@@ -1,0 +1,73 @@
+> 本地环境准备见 [RUNNING.md](RUNNING.md)。当前执行环境不提供 Docker，不要先尝试 `docker compose`。
+
+# ZrB2 Sinter Porosity
+
+Pure Python 3.11 standard-library batch-invariant aggregation, apparent porosity regression, microcrack drift gating, and transactional SQLite WAL rollback engine for ultra-high-temperature ZrB2 ceramic hot-press sintering.
+
+## Local Quickstart & Verification
+
+No external packages or virtual environment installs are required. Run tests and CLI workflows directly with Python 3.11:
+
+```bash
+# Run full unit test suite (standard library unittest)
+PYTHONPATH=src python3 -m unittest discover -s tests -p "test_*.py" -v
+
+# Optional: run via pytest if installed locally
+PYTHONPATH=src pytest -q
+
+# End-to-end sintering demo (intake, batch commit, retraction, rollback)
+PYTHONPATH=src python3 -m zrb2_sinter_porosity demo
+
+# Throughput, P95 latency, and tracemalloc peak memory benchmark
+PYTHONPATH=src python3 -m zrb2_sinter_porosity bench --items 400 --batches 10
+
+# Six-mode batch parity and rollback/revocation fault replay
+PYTHONPATH=src python3 -m zrb2_sinter_porosity fault-replay
+
+# Start local HTTP API server on port 8000
+PYTHONPATH=src python3 -m zrb2_sinter_porosity serve --host 127.0.0.1 --port 8000
+```
+
+## Domain Overview & Architecture
+
+Multi-cavity graphite dies inside ZrB2 hot-press furnaces operate near 1950 deg C under uniaxial load and vacuum. Telemetry arrives in variable micro-batches alongside graphite dummy spacer dies and occasional late quality-inspection retractions.
+
+Seven isolated domain subpackages under `src/zrb2_sinter_porosity/` handle the full workflow:
+
+- `die_press_intake`: Causal timestamp cutoff filtering, dummy-die masking, non-finite and physical-bounds rejection, canonical `(press_unit, die_cavity, reading_seq)` sorting, and hash shard routing.
+- `porosity_center_norm`: Two-pass sample-anchor dispersion scaling in high-precision decimal arithmetic with shift invariance and zero-variance/empty-cavity guards.
+- `boride_shard_sum`: Fixed-point `10^10` scaled-integer associative reduction across shards and micro-batches, plus exact inverse retraction deltas.
+- `densify_grad_sched`: Warm-restart coordinate-clipped fixed-point gradient accumulator for apparent porosity regression weights with epoch fencing and full staged-buffer purge on rollback.
+- `microcrack_gate`: Cross-batch thermal-shock drift detector, overflow/underflow-safe cavity severity weighting, outlier die quarantine, and sintering-version fencing.
+- `hotpress_wal_store`: SQLite WAL ledger (`hotpress_epochs`, `die_commits`, `revoked_dies`) with `BEGIN IMMEDIATE` optimistic concurrency, idempotent batch-key replay, conflict rejection, revocation, and atomic rollback.
+- `sinter_parity_audit`: Six-mode parity verifier (`single`, `micro`, `full`, `shuffled`, `sharded`, `padded`), rollback/revocation fault-replay suite, and `tracemalloc` benchmark runner.
+
+Top-level orchestration lives in `pipeline.py`, `http_api.py`, and `cli.py`. Detailed contracts and Phase-2 extension hooks are documented in `docs/DESIGN.md` and `docs/SPEC.md`.
+
+## HTTP API Endpoints
+
+- `GET /healthz`: Service health, active epoch, and version metadata.
+- `GET /routes`: Route discovery table.
+- `POST /api/v1/sinter/batches`: Submit a telemetry batch with `batch_key`, `cutoff_ts_ms`, and `readings`.
+- `GET /api/v1/sinter/ledger`: Inspect active epoch, generation, regression weights, fixed-point porosity aggregates, and drift gate status.
+- `POST /api/v1/sinter/rollback`: Roll back ledger and all stateful modules to `target_epoch_id`.
+- `POST /api/v1/sinter/parity`: Execute six-mode parity audit over submitted or default sintering data.
+
+## Configuration & Phase-2 Roadmap
+
+Runtime defaults live in `config/defaults.json` (shard count, physical telemetry bounds, variance floor, `10^10` fixed-point scale, warm-restart period, gradient clip bound, and microcrack quarantine thresholds).
+
+Planned Phase-2 enhancements:
+- Multi-zone die thermocouple spatial gradient features.
+- Asynchronous WAL checkpoint replication for multi-furnace archival.
+- Pluggable nonlinear sintering kinetics regression head.
+
+## Optional Container Deployment
+
+To run the HTTP API inside a minimal Python 3.11 container exposed on host port `18580`:
+
+```bash
+docker compose up -d --build
+curl -s http://127.0.0.1:18580/healthz
+docker compose down
+```

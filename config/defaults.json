@@ -1,0 +1,38 @@
+{
+  "service_name": "zrb2_sinter_porosity",
+  "intake": {
+    "shard_count": 4,
+    "min_temp_c": 20.0,
+    "max_temp_c": 1000000000.0,
+    "min_load_mpa": 0.0,
+    "max_load_mpa": 500.0,
+    "min_vacuum_pa": 0.0,
+    "max_vacuum_pa": 101325.0,
+    "min_soak_min": 0.0,
+    "max_soak_min": 10080.0,
+    "min_porosity_pct": 0.0,
+    "max_porosity_pct": 100.0
+  },
+  "normalization": {
+    "min_variance_floor": 1e-12,
+    "decimal_precision": 38
+  },
+  "reduction": {
+    "fixed_scale_digits": 10
+  },
+  "gradient": {
+    "base_lr": 0.05,
+    "min_lr": 0.005,
+    "restart_period": 8,
+    "clip_bound": 2.5
+  },
+  "microcrack_gate": {
+    "drift_warn_threshold": 1.5,
+    "drift_halt_threshold": 3.0,
+    "quarantine_z_threshold": 3.5,
+    "min_cavities_for_quarantine": 3
+  },
+  "storage": {
+    "busy_timeout_ms": 5000
+  }
+}
