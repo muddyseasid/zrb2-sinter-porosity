@@ -21,6 +21,12 @@ PYTHONPATH=src python3 -m zrb2_sinter_porosity demo
 # Throughput, P95 latency, and tracemalloc peak memory benchmark
 PYTHONPATH=src python3 -m zrb2_sinter_porosity bench --items 400 --batches 10
 
+# Calibrate the production 1000-blank time/memory ceiling used by resume planning
+PYTHONPATH=src python3 -m zrb2_sinter_porosity budget --items 1000 --batches 10
+
+# Outage recovery demo: empty mold batch, out-of-order arrivals, legacy high-vacuum molds
+PYTHONPATH=src python3 -m zrb2_sinter_porosity resume-demo
+
 # Six-mode batch parity and rollback/revocation fault replay
 PYTHONPATH=src python3 -m zrb2_sinter_porosity fault-replay
 
@@ -32,15 +38,16 @@ PYTHONPATH=src python3 -m zrb2_sinter_porosity serve --host 127.0.0.1 --port 800
 
 Multi-cavity graphite dies inside ZrB2 hot-press furnaces operate near 1950 deg C under uniaxial load and vacuum. Telemetry arrives in variable micro-batches alongside graphite dummy spacer dies and occasional late quality-inspection retractions.
 
-Seven isolated domain subpackages under `src/zrb2_sinter_porosity/` handle the full workflow:
+Eight isolated domain subpackages under `src/zrb2_sinter_porosity/` handle the full workflow:
 
-- `die_press_intake`: Causal timestamp cutoff filtering, dummy-die masking, non-finite and physical-bounds rejection, canonical `(press_unit, die_cavity, reading_seq)` sorting, and hash shard routing.
+- `die_press_intake`: Causal timestamp cutoff filtering, dummy-die masking, non-finite and physical-bounds rejection, sintering-regime (`process_mode`) validation, canonical `(press_unit, die_cavity, reading_seq)` sorting, and hash shard routing.
 - `porosity_center_norm`: Two-pass sample-anchor dispersion scaling in high-precision decimal arithmetic with shift invariance and zero-variance/empty-cavity guards.
 - `boride_shard_sum`: Fixed-point `10^10` scaled-integer associative reduction across shards and micro-batches, plus exact inverse retraction deltas.
 - `densify_grad_sched`: Warm-restart coordinate-clipped fixed-point gradient accumulator for apparent porosity regression weights with epoch fencing and full staged-buffer purge on rollback.
 - `microcrack_gate`: Cross-batch thermal-shock drift detector, overflow/underflow-safe cavity severity weighting, outlier die quarantine, and sintering-version fencing.
-- `hotpress_wal_store`: SQLite WAL ledger (`hotpress_epochs`, `die_commits`, `revoked_dies`) with `BEGIN IMMEDIATE` optimistic concurrency, idempotent batch-key replay, conflict rejection, revocation, and atomic rollback.
+- `hotpress_wal_store`: SQLite WAL ledger (`hotpress_epochs`, `die_commits`, `revoked_dies`, `empty_batch_journals`) with `BEGIN IMMEDIATE` optimistic concurrency, idempotent batch-key replay, conflict rejection, revocation, atomic rollback, and canonical epoch rebuild.
 - `sinter_parity_audit`: Six-mode parity verifier (`single`, `micro`, `full`, `shuffled`, `sharded`, `padded`), rollback/revocation fault-replay suite, and `tracemalloc` benchmark runner.
+- `resume_reconcile`: Post-outage canonical whole-furnace replay, regime-isolated densification heads, deterministic merge/split planning with reason-coded decisions, fast-path parity cross-check, and 1000-blank time/memory budget enforcement.
 
 Top-level orchestration lives in `pipeline.py`, `http_api.py`, and `cli.py`. Detailed contracts and Phase-2 extension hooks are documented in `docs/DESIGN.md` and `docs/SPEC.md`.
 
@@ -48,14 +55,16 @@ Top-level orchestration lives in `pipeline.py`, `http_api.py`, and `cli.py`. Det
 
 - `GET /healthz`: Service health, active epoch, and version metadata.
 - `GET /routes`: Route discovery table.
-- `POST /api/v1/sinter/batches`: Submit a telemetry batch with `batch_key`, `cutoff_ts_ms`, and `readings`.
-- `GET /api/v1/sinter/ledger`: Inspect active epoch, generation, regression weights, fixed-point porosity aggregates, and drift gate status.
+- `POST /api/v1/sinter/batches`: Submit a telemetry batch with `batch_key`, `cutoff_ts_ms`, optional `batch_seq`, and per-reading `process_mode`.
+- `GET /api/v1/sinter/ledger`: Inspect active epoch, generation, regression weights (global plus per-regime), fixed-point porosity aggregates, drift gate status, and empty-batch count.
 - `POST /api/v1/sinter/rollback`: Roll back ledger and all stateful modules to `target_epoch_id`.
 - `POST /api/v1/sinter/parity`: Execute six-mode parity audit over submitted or default sintering data.
+- `POST /api/v1/sinter/resume`: Reconnect an interrupted run to already-collected batches, replay them canonically, and re-book the whole-furnace account; returns the merge/split plan with reason codes, fast-path parity result, and measured resource usage.
+- `POST /api/v1/sinter/budget`: Calibrate the 1000-blank time/memory resource ceiling.
 
 ## Configuration & Phase-2 Roadmap
 
-Runtime defaults live in `config/defaults.json` (shard count, physical telemetry bounds, variance floor, `10^10` fixed-point scale, warm-restart period, gradient clip bound, and microcrack quarantine thresholds).
+Runtime defaults live in `config/defaults.json` (shard count, physical telemetry bounds, variance floor, `10^10` fixed-point scale, warm-restart period, gradient clip bound, microcrack quarantine thresholds, and resume reconciliation merge tolerance / parity tolerances / resource safety factor).
 
 Planned Phase-2 enhancements:
 - Multi-zone die thermocouple spatial gradient features.

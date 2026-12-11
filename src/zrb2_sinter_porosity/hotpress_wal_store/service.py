@@ -28,6 +28,9 @@ _SCHEMA_STMTS: tuple[str, ...] = (
     "CREATE TABLE IF NOT EXISTS hotpress_epochs (epoch_id INTEGER PRIMARY KEY, version INTEGER NOT NULL, parent_epoch_id INTEGER, generation INTEGER NOT NULL, state_json TEXT NOT NULL, state_digest TEXT NOT NULL, status TEXT NOT NULL, created_ts_ms INTEGER NOT NULL)",
     "CREATE TABLE IF NOT EXISTS die_commits (batch_key TEXT PRIMARY KEY, epoch_id INTEGER NOT NULL, payload_digest TEXT NOT NULL, record_count INTEGER NOT NULL, sum_digest TEXT NOT NULL, status TEXT NOT NULL, payload_json TEXT NOT NULL, committed_ts_ms INTEGER NOT NULL)",
     "CREATE TABLE IF NOT EXISTS revoked_dies (revocation_id INTEGER PRIMARY KEY AUTOINCREMENT, batch_key TEXT NOT NULL, reading_key TEXT NOT NULL, revoked_epoch_id INTEGER NOT NULL, reason TEXT NOT NULL, delta_json TEXT NOT NULL, revoked_ts_ms INTEGER NOT NULL, UNIQUE(batch_key, reading_key))",
+    # Empty (dummy-only / fully rejected) batches are journaled separately and
+    # must never advance the official ledger epoch/version/generation.
+    "CREATE TABLE IF NOT EXISTS empty_batch_journals (batch_key TEXT PRIMARY KEY, payload_digest TEXT NOT NULL, raw_count INTEGER NOT NULL, dummy_masked_count INTEGER NOT NULL, future_blocked_count INTEGER NOT NULL, rejected_count INTEGER NOT NULL, reason TEXT NOT NULL, journaled_ts_ms INTEGER NOT NULL)",
 )
 
 
@@ -75,10 +78,25 @@ class HotPressWalStore:
         with self._immediate_tx():
             for stmt in _SCHEMA_STMTS:
                 self._conn.execute(stmt)
+            self._migrate_batch_seq_column()
             for key in ("active_epoch_id", "active_version", "generation"):
                 self._conn.execute(
                     "INSERT OR IGNORE INTO ledger_meta(meta_key, meta_value) VALUES (?, '0')", (key,)
                 )
+
+    def _migrate_batch_seq_column(self) -> None:
+        """Adds the canonical batch_seq ordering column for databases created pre-resume."""
+        columns = {str(row["name"]) for row in self._conn.execute("PRAGMA table_info(die_commits)").fetchall()}
+        if "batch_seq" not in columns:
+            self._conn.execute("ALTER TABLE die_commits ADD COLUMN batch_seq INTEGER")
+            # Legacy rows keep arrival order as their canonical sequence.
+            self._conn.execute(
+                "UPDATE die_commits SET batch_seq = (SELECT COALESCE(MAX(c2.epoch_id), 0) "
+                "FROM die_commits c2 WHERE c2.batch_key = die_commits.batch_key)"
+            )
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_die_commits_batch_seq ON die_commits(batch_seq)"
+        )
 
     def ensure_genesis_epoch(self, initial_state: dict[str, Any]) -> EpochCheckpoint:
         with self._immediate_tx():
@@ -117,9 +135,139 @@ class HotPressWalStore:
             ).fetchone()
             return None if row is None else {"status": str(row["status"]), "payload": json.loads(str(row["payload_json"]))}
 
+    def lookup_empty_batch(self, batch_key: str) -> dict[str, Any] | None:
+        """Returns the empty-batch journal row (no ledger version is advanced by such batches)."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT batch_key, payload_digest, raw_count, dummy_masked_count, future_blocked_count, "
+                "rejected_count, reason FROM empty_batch_journals WHERE batch_key = ?",
+                (batch_key,),
+            ).fetchone()
+            if row is None:
+                return None
+            return {
+                "batch_key": str(row["batch_key"]),
+                "payload_digest": str(row["payload_digest"]),
+                "raw_count": int(row["raw_count"]),
+                "dummy_masked_count": int(row["dummy_masked_count"]),
+                "future_blocked_count": int(row["future_blocked_count"]),
+                "rejected_count": int(row["rejected_count"]),
+                "reason": str(row["reason"]),
+            }
+
+    def journal_empty_batch(
+        self,
+        batch_key: str,
+        payload_digest: str,
+        raw_count: int,
+        dummy_masked_count: int,
+        future_blocked_count: int,
+        rejected_count: int,
+        reason: str,
+    ) -> dict[str, Any]:
+        """Idempotently records an empty batch without touching epoch/version/generation."""
+        with self._immediate_tx():
+            existing = self._conn.execute(
+                "SELECT payload_digest FROM empty_batch_journals WHERE batch_key = ?", (batch_key,)
+            ).fetchone()
+            if existing is not None:
+                if str(existing["payload_digest"]) != payload_digest:
+                    raise BatchKeyConflictError(
+                        f"empty batch_key '{batch_key}' replayed with conflicting payload"
+                    )
+            else:
+                self._conn.execute(
+                    "INSERT INTO empty_batch_journals VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        batch_key, payload_digest, int(raw_count), int(dummy_masked_count),
+                        int(future_blocked_count), int(rejected_count), reason, int(time.time() * 1000),
+                    ),
+                )
+            meta = self._read_meta_unlocked()
+            return {
+                "status": "EMPTY_BATCH_JOURNALED",
+                "batch_key": batch_key,
+                "active_epoch_id": meta[0],
+                "active_version": meta[1],
+                "generation": meta[2],
+            }
+
+    def list_canonical_batches(self) -> list[dict[str, Any]]:
+        """Returns all live (non-rolled-back) batches ordered by canonical batch_seq then batch_key."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT c.batch_key, c.epoch_id, c.batch_seq, c.payload_digest, c.record_count, "
+                "c.sum_digest, c.status, c.payload_json "
+                "FROM die_commits c WHERE c.status != 'ROLLED_BACK' "
+                "ORDER BY c.batch_seq ASC, c.batch_key ASC"
+            ).fetchall()
+            return [
+                {
+                    "batch_key": str(r["batch_key"]),
+                    "epoch_id": int(r["epoch_id"]),
+                    "batch_seq": int(r["batch_seq"]) if r["batch_seq"] is not None else int(r["epoch_id"]) - 1,
+                    "payload_digest": str(r["payload_digest"]),
+                    "record_count": int(r["record_count"]),
+                    "sum_digest": str(r["sum_digest"]),
+                    "status": str(r["status"]),
+                    "payload_record": json.loads(str(r["payload_json"])),
+                }
+                for r in rows
+            ]
+
+    def max_batch_seq(self) -> int:
+        with self._lock:
+            row = self._conn.execute("SELECT COALESCE(MAX(batch_seq), 0) AS m FROM die_commits").fetchone()
+            return int(row["m"]) if row is not None else 0
+
+    def rebuild_canonical_epochs(
+        self,
+        ordered_entries: Sequence[dict[str, Any]],
+    ) -> int:
+        """Atomically rebuilds the epoch chain in canonical batch_seq order.
+
+        Out-of-order arrivals after an outage leave epoch ids that do not match the
+        canonical whole-furnace sequence. This method supersedes every prior epoch and
+        die commit and re-creates one epoch per canonical batch, each carrying the
+        authoritative replay state. Genesis (epoch 0) and the empty-batch journal are
+        preserved. Returns the new active epoch id.
+        """
+        with self._immediate_tx():
+            ordered = sorted(ordered_entries, key=lambda e: (e["batch_seq"], e["batch_key"]))
+            # Remove the prior chain so canonical epochs can reclaim ids 1..N; genesis
+            # (epoch 0) and the empty-batch journal are intentionally preserved.
+            self._conn.execute("DELETE FROM hotpress_epochs WHERE epoch_id > 0")
+            self._conn.execute("DELETE FROM die_commits")
+            now_ms = int(time.time() * 1000)
+            parent_epoch = 0
+            generation = 0
+            for idx, entry in enumerate(ordered, start=1):
+                generation += 1
+                state_json = _canonical_json(entry["epoch_state"])
+                self._conn.execute(
+                    "INSERT INTO hotpress_epochs VALUES (?, ?, ?, ?, ?, ?, 'ACTIVE', ?)",
+                    (idx, idx, parent_epoch, generation, state_json, _digest_str(state_json), now_ms),
+                )
+                self._conn.execute(
+                    "INSERT INTO die_commits VALUES (?, ?, ?, ?, ?, 'COMMITTED', ?, ?, ?)",
+                    (
+                        entry["batch_key"], idx, entry["payload_digest"], int(entry["record_count"]),
+                        entry["sum_digest"], _canonical_json(entry["payload_record"]), now_ms,
+                        int(entry["batch_seq"]),
+                    ),
+                )
+                parent_epoch = idx
+            self._write_meta_unlocked(len(ordered), len(ordered), generation)
+            return len(ordered)
+
+    def empty_batch_count(self) -> int:
+        with self._lock:
+            return int(self._conn.execute("SELECT COUNT(*) FROM empty_batch_journals").fetchone()[0])
+
     def commit_batch_epoch(
         self, batch_key: str, payload_digest: str, record_count: int, sum_digest: str,
         payload_record: dict[str, Any], epoch_state: dict[str, Any], expected_generation: int | None = None,
+        batch_seq: int | None = None,
     ) -> CommitReceipt:
         with self._immediate_tx():
             active_epoch, active_version, generation = self._read_meta_unlocked()
@@ -142,9 +290,11 @@ class HotPressWalStore:
                 "INSERT INTO hotpress_epochs VALUES (?, ?, ?, ?, ?, ?, 'ACTIVE', ?)",
                 (next_epoch, next_ver, active_epoch, next_gen, state_json, _digest_str(state_json), now_ms),
             )
+            canonical_seq = int(batch_seq) if batch_seq is not None else (next_epoch - 1)
             self._conn.execute(
-                "INSERT INTO die_commits VALUES (?, ?, ?, ?, ?, 'COMMITTED', ?, ?)",
-                (batch_key, next_epoch, payload_digest, int(record_count), sum_digest, _canonical_json(payload_record), now_ms),
+                "INSERT INTO die_commits VALUES (?, ?, ?, ?, ?, 'COMMITTED', ?, ?, ?)",
+                (batch_key, next_epoch, payload_digest, int(record_count), sum_digest,
+                 _canonical_json(payload_record), now_ms, canonical_seq),
             )
             self._write_meta_unlocked(next_epoch, next_ver, next_gen)
             return CommitReceipt(batch_key, next_epoch, next_ver, next_gen, "COMMITTED", payload_digest, int(record_count), sum_digest)
@@ -203,9 +353,10 @@ class HotPressWalStore:
             active_epoch, active_version, generation = self._read_meta_unlocked()
             c_cnt = int(self._conn.execute("SELECT COUNT(*) FROM die_commits WHERE status != 'ROLLED_BACK'").fetchone()[0])
             r_cnt = int(self._conn.execute("SELECT COUNT(*) FROM revoked_dies").fetchone()[0])
+            e_cnt = int(self._conn.execute("SELECT COUNT(*) FROM empty_batch_journals").fetchone()[0])
             return LedgerSnapshot(
                 active_epoch, active_version, generation, c_cnt, r_cnt,
-                self._journal_mode, self._fetch_epoch_unlocked(active_epoch),
+                self._journal_mode, self._fetch_epoch_unlocked(active_epoch), e_cnt,
             )
 
     @staticmethod

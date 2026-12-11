@@ -9,12 +9,14 @@ from collections.abc import Iterable, Sequence
 from typing import Any
 
 from zrb2_sinter_porosity.die_press_intake.contracts import (
+    VALID_PROCESS_MODES,
     CleanCavityReading,
     IntakeBatchResult,
     IntakeConfig,
     RawCavityReading,
     RejectedReading,
     RejectionReason,
+    normalize_process_mode,
 )
 
 
@@ -80,6 +82,7 @@ class DiePressIntakeService:
                     float(item.die_temp_c), float(item.uniaxial_load_mpa),
                     float(item.vacuum_pa), float(item.soak_min),
                     float(item.apparent_porosity_pct), shard_id,
+                    normalize_process_mode(item.process_mode),
                 )
             )
 
@@ -125,6 +128,9 @@ class DiePressIntakeService:
             return RejectionReason.DUMMY_MASKED, "graphite spacer dummy die masked"
         if not item.press_unit.strip() or not item.die_cavity.strip() or item.reading_seq < 0:
             return RejectionReason.INVALID_IDENTITY, "empty press/cavity identity or negative seq"
+        mode = normalize_process_mode(item.process_mode)
+        if mode not in VALID_PROCESS_MODES:
+            return RejectionReason.INVALID_PROCESS_MODE, f"unknown process_mode '{mode}'"
         if item.event_ts_ms < 0:
             return RejectionReason.OUT_OF_RANGE, "negative event timestamp"
         if item.event_ts_ms > cutoff_ts_ms:

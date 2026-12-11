@@ -86,3 +86,4 @@ class LedgerSnapshot:
     revoked_die_count: int
     journal_mode: str
     active_checkpoint: EpochCheckpoint | None
+    empty_batch_count: int = 0

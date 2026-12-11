@@ -25,6 +25,8 @@ ROUTE_MANIFEST: tuple[dict[str, str], ...] = (
     {"method": "GET", "path": "/api/v1/sinter/ledger", "summary": "Inspect ledger and model checkpoint"},
     {"method": "POST", "path": "/api/v1/sinter/rollback", "summary": "Roll back to target epoch"},
     {"method": "POST", "path": "/api/v1/sinter/parity", "summary": "Run six-mode parity audit"},
+    {"method": "POST", "path": "/api/v1/sinter/resume", "summary": "Resume interrupted run and reconcile canonical whole-furnace account"},
+    {"method": "POST", "path": "/api/v1/sinter/budget", "summary": "Calibrate the 1000-blank time/memory resource ceiling"},
 )
 
 
@@ -75,12 +77,14 @@ class SinterApiDispatcher:
                 cutoff_ts_ms = int(payload["cutoff_ts_ms"])
                 expected_gen = payload.get("expected_generation")
                 commit_step = bool(payload.get("commit_step", True))
+                batch_seq = payload.get("batch_seq")
                 result = self._pipeline.submit_batch(
                     batch_key=batch_key,
                     readings=readings,
                     cutoff_ts_ms=cutoff_ts_ms,
                     expected_generation=int(expected_gen) if expected_gen is not None else None,
                     commit_step=commit_step,
+                    batch_seq=int(batch_seq) if batch_seq is not None else None,
                 )
                 return HTTPStatus.OK.value, result
 
@@ -105,6 +109,36 @@ class SinterApiDispatcher:
                 result = self._pipeline.run_parity_audit(
                     readings=readings,
                     cutoff_ts_ms=int(cutoff) if cutoff is not None else None,
+                )
+                return HTTPStatus.OK.value, result
+
+            if verb == "POST" and path == "/api/v1/sinter/resume":
+                payload = self._decode_json(body_bytes) if body_bytes.strip() else {}
+                new_batches = payload.get("new_batches") or []
+                if not isinstance(new_batches, list):
+                    return HTTPStatus.BAD_REQUEST.value, {"error": "new_batches must be a list"}
+                budget_payload = payload.get("resource_budget")
+                resource_budget = None
+                if isinstance(budget_payload, dict):
+                    from zrb2_sinter_porosity.resume_reconcile import ResourceBudget
+                    resource_budget = ResourceBudget(
+                        reference_items=int(budget_payload.get("reference_items", 1000)),
+                        max_seconds=float(budget_payload["max_seconds"]),
+                        peak_memory_kib=float(budget_payload["peak_memory_kib"]),
+                        safety_factor=float(budget_payload.get("safety_factor", 1.0)),
+                    )
+                result = self._pipeline.resume_reconcile(
+                    new_batches=new_batches,
+                    resource_budget=resource_budget,
+                    reject_on_budget_breach=bool(payload.get("reject_on_budget_breach", False)),
+                )
+                return HTTPStatus.OK.value, result
+
+            if verb == "POST" and path == "/api/v1/sinter/budget":
+                payload = self._decode_json(body_bytes) if body_bytes.strip() else {}
+                result = self._pipeline.calibrate_resource_budget(
+                    reference_items=int(payload.get("reference_items", 1000)),
+                    batches=int(payload.get("batches", 10)),
                 )
                 return HTTPStatus.OK.value, result
 

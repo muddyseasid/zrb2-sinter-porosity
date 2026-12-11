@@ -7,6 +7,8 @@ import unittest
 from zrb2_sinter_porosity.die_press_intake import (
     DiePressIntakeService,
     IntakeConfig,
+    PROCESS_MODE_HIGH_VACUUM_LEGACY,
+    PROCESS_MODE_STANDARD,
     RawCavityReading,
     RejectionReason,
     compute_shard_id,
@@ -121,6 +123,23 @@ class TestDiePressIntake(unittest.TestCase):
         self.assertEqual(len(res.accepted), 1)
         with self.assertRaises(ValueError):
             svc.ingest_batch([raw_dict], cutoff_ts_ms=-1)
+
+    def test_process_mode_defaults_and_is_validated(self) -> None:
+        svc = DiePressIntakeService()
+        default_row = _make_reading(seq=1)
+        res = svc.ingest_batch([default_row], cutoff_ts_ms=2000)
+        self.assertEqual(res.accepted[0].process_mode, PROCESS_MODE_STANDARD)
+
+        legacy = RawCavityReading(
+            **{**_make_reading(seq=2).__dict__, "process_mode": "high_vacuum_legacy"}
+        )
+        res_legacy = svc.ingest_batch([legacy], cutoff_ts_ms=2000)
+        self.assertEqual(res_legacy.accepted[0].process_mode, PROCESS_MODE_HIGH_VACUUM_LEGACY)
+
+        bad = RawCavityReading(**{**_make_reading(seq=3).__dict__, "process_mode": "MYSTERY_MODE"})
+        res_bad = svc.ingest_batch([bad], cutoff_ts_ms=2000)
+        self.assertEqual(len(res_bad.accepted), 0)
+        self.assertEqual(res_bad.rejected[0].reason, RejectionReason.INVALID_PROCESS_MODE)
 
 
 if __name__ == "__main__":

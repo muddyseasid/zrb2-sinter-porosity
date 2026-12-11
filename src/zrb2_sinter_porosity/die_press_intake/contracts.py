@@ -14,6 +14,23 @@ class RejectionReason(str, Enum):
     OUT_OF_RANGE = "OUT_OF_RANGE"
     INVALID_IDENTITY = "INVALID_IDENTITY"
     DUPLICATE_KEY = "DUPLICATE_KEY"
+    INVALID_PROCESS_MODE = "INVALID_PROCESS_MODE"
+
+
+# Sintering process regimes. Legacy high-vacuum tooling mixed into the same
+# campaign must not contaminate the standard-cavity densification estimate, so
+# every reading carries an explicit regime tag (defaulting to STANDARD).
+PROCESS_MODE_STANDARD = "STANDARD"
+PROCESS_MODE_HIGH_VACUUM_LEGACY = "HIGH_VACUUM_LEGACY"
+VALID_PROCESS_MODES: frozenset[str] = frozenset(
+    {PROCESS_MODE_STANDARD, PROCESS_MODE_HIGH_VACUUM_LEGACY}
+)
+
+
+def normalize_process_mode(raw: Any) -> str:
+    """Coerces an inbound process-mode tag to a canonical uppercase regime string."""
+    mode = str(raw if raw is not None else PROCESS_MODE_STANDARD).strip().upper()
+    return mode or PROCESS_MODE_STANDARD
 
 
 @dataclass(frozen=True)
@@ -47,6 +64,7 @@ class RawCavityReading:
     soak_min: float
     apparent_porosity_pct: float
     is_dummy_die: bool = False
+    process_mode: str = PROCESS_MODE_STANDARD
 
     @classmethod
     def from_mapping(cls, raw: dict[str, Any]) -> RawCavityReading:
@@ -62,6 +80,7 @@ class RawCavityReading:
             float(raw.get("soak_min", nan)),
             float(raw.get("apparent_porosity_pct", nan)),
             bool(raw.get("is_dummy_die", False)),
+            normalize_process_mode(raw.get("process_mode", PROCESS_MODE_STANDARD)),
         )
 
 
@@ -77,6 +96,7 @@ class CleanCavityReading:
     soak_min: float
     apparent_porosity_pct: float
     shard_id: int
+    process_mode: str = PROCESS_MODE_STANDARD
 
     @property
     def canonical_key(self) -> tuple[str, str, int]:
@@ -102,6 +122,7 @@ class CleanCavityReading:
             float(payload["soak_min"]),
             float(payload["apparent_porosity_pct"]),
             int(payload["shard_id"]),
+            normalize_process_mode(payload.get("process_mode", PROCESS_MODE_STANDARD)),
         )
 
 

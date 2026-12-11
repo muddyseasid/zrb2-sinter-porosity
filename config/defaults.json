@@ -34,5 +34,11 @@
   },
   "storage": {
     "busy_timeout_ms": 5000
+  },
+  "resume_reconcile": {
+    "merge_mean_porosity_tol_pct": 0.5,
+    "resource_safety_factor": 1.0,
+    "weight_parity_tol_fp": 0,
+    "porosity_parity_tol_fp": 0
   }
 }
